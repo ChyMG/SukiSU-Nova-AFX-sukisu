@@ -141,6 +141,7 @@ jobs:
           KSU_EXPECTED_SIZE: ${{ needs.prepare.outputs.expected_size }}
           KSU_EXPECTED_HASH: ${{ needs.prepare.outputs.expected_hash }}
           KSU_VERSION: ${{ needs.prepare.outputs.version_code }}
+          KSU_BUILD_TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           set -eux
           make CONFIG_KSU=m CONFIG_KPM=y CC=clang \
@@ -148,6 +149,7 @@ jobs:
             KSU_EXPECTED_SIZE="$KSU_EXPECTED_SIZE" \
             KSU_EXPECTED_HASH="$KSU_EXPECTED_HASH" \
             KSU_VERSION="$KSU_VERSION" \
+            KSU_BUILD_TAG="$KSU_BUILD_TAG" \
             KSU_BUILD_REF=release
           mkdir -p ../out
           cp kernelsu.ko "../out/${KMI}_kernelsu.ko"
