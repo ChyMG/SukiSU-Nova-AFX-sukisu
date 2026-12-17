@@ -55,10 +55,12 @@ internal suspend fun isDownloadAvailable(uri: Uri): Boolean = withContext(Dispat
 
 fun checkNewVersion(): LatestVersionInfo = checkReleaseVersion("latest", isCi = false)
 
-fun checkNewCiVersion(): LatestVersionInfo = checkReleaseVersion("tags/manager-ci", isCi = true)
+fun checkNewCiVersion(): LatestVersionInfo = checkReleaseVersion("latest", isCi = false)
 
 private const val RELEASE_API =
-    "https://git.zako.shirkneko.top:20004/api/v1/repos/shirkneko/SukiSU/releases"
+    "https://api.github.com/repos/ChyMG/SukiSU-Nova-AFX-sukisu/releases"
+private const val RELEASE_ASSET_PREFIX =
+    "https://github.com/ChyMG/SukiSU-Nova-AFX-sukisu/releases/download/"
 
 private fun checkReleaseVersion(endpoint: String, isCi: Boolean): LatestVersionInfo {
     if (!isNetworkAvailable(ksuApp)) return LatestVersionInfo()
@@ -87,7 +89,7 @@ private fun checkReleaseVersion(endpoint: String, isCi: Boolean): LatestVersionI
                         return LatestVersionInfo()
                     }
                 val downloadUrl = apk.optString("browser_download_url")
-                    .takeIf { it.startsWith("https://git.zako.shirkneko.top:20004/shirkneko/SukiSU/releases/download/manager-ci/") }
+                    .takeIf { it.startsWith(RELEASE_ASSET_PREFIX) }
                     ?: return LatestVersionInfo()
                 return LatestVersionInfo(versionCode, downloadUrl, changelog)
             }
