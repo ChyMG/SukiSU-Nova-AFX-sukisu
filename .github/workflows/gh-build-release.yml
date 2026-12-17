@@ -170,7 +170,7 @@ jobs:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@nightly
       - name: Install targets
-        run: rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android riscv64-linux-android
+        run: rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
       - name: Setup Android NDK
         uses: nttld/setup-ndk@v1
         id: setup-ndk
@@ -186,30 +186,21 @@ jobs:
           export CC_aarch64_linux_android="$NDK_BIN/aarch64-linux-android26-clang"
           export CC_armv7_linux_androideabi="$NDK_BIN/armv7a-linux-androideabi26-clang"
           export CC_x86_64_linux_android="$NDK_BIN/x86_64-linux-android26-clang"
-          export CC_riscv64_linux_android="$NDK_BIN/riscv64-linux-android35-clang"
           export AR_aarch64_linux_android="$NDK_BIN/llvm-ar"
           export AR_armv7_linux_androideabi="$NDK_BIN/llvm-ar"
           export AR_x86_64_linux_android="$NDK_BIN/llvm-ar"
-          export AR_riscv64_linux_android="$NDK_BIN/llvm-ar"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
           export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$CC_armv7_linux_androideabi"
           export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$CC_x86_64_linux_android"
-          export CARGO_TARGET_RISCV64_LINUX_ANDROID_LINKER="$CC_riscv64_linux_android"
 
           cargo build -p ksuinit --target aarch64-linux-android --release
           cargo build -p ksuinit --target armv7-linux-androideabi --release
           cargo build -p ksuinit --target x86_64-linux-android --release
-          # riscv64 needs nightly -Zbuild-std for Android target
-          cargo +nightly build -Z build-std=std,panic_abort -p ksuinit --target riscv64-linux-android --release || \
-            echo "riscv64 ksuinit build failed (non-fatal)"
 
           mkdir -p out
           cp target/aarch64-linux-android/release/ksuinit out/ksuinit-aarch64
           cp target/armv7-linux-androideabi/release/ksuinit out/ksuinit-arm
           cp target/x86_64-linux-android/release/ksuinit out/ksuinit-x86_64
-          if [ -f target/riscv64-linux-android/release/ksuinit ]; then
-            cp target/riscv64-linux-android/release/ksuinit out/ksuinit-riscv64
-          fi
           ls -lh out/
       - name: Upload ksuinit
         uses: actions/upload-artifact@v4
@@ -264,9 +255,6 @@ jobs:
           cp -fv artifacts/ksuinit/ksuinit-aarch64 userspace/ksud/bin/aarch64/ksuinit
           cp -fv artifacts/ksuinit/ksuinit-arm userspace/ksud/bin/arm/ksuinit
           cp -fv artifacts/ksuinit/ksuinit-x86_64 userspace/ksud/bin/x86_64/ksuinit
-          if [ -f artifacts/ksuinit/ksuinit-riscv64 ]; then
-            cp -fv artifacts/ksuinit/ksuinit-riscv64 userspace/ksud/bin/riscv64/ksuinit
-          fi
           echo "== packed =="
           ls -la userspace/ksud/bin/aarch64/
       - name: Build ksud
