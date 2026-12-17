@@ -25,6 +25,7 @@ jobs:
       version_name: ${{ steps.ver.outputs.version_name }}
       expected_size: ${{ steps.sig.outputs.expected_size }}
       expected_hash: ${{ steps.sig.outputs.expected_hash }}
+      using_key: ${{ steps.sig.outputs.using_provided_key }}
       tag: ${{ steps.tag.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
@@ -95,12 +96,13 @@ jobs:
           echo "expected_hash=$EXPECTED_HASH" >> "$GITHUB_OUTPUT"
           echo "Manager signature: size=$EXPECTED_SIZE hash=$EXPECTED_HASH"
           cat > out/ks.meta <<META
-STOREPASS=$STOREPASS
-ALIAS=$ALIAS
-KEYPASS=$KEYPASS
-META
+          STOREPASS=$STOREPASS
+          ALIAS=$ALIAS
+          KEYPASS=$KEYPASS
+          META
 
-      - name: Upload build keystore (for manager signing)
+      - name: Upload temporary build keystore (public fallback only)
+        if: steps.sig.outputs.using_provided_key != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: build-keystore
@@ -346,17 +348,31 @@ META
           cp ../artifacts/ksud-armv7-linux-androideabi/ksud app/src/main/jniLibs/armeabi-v7a/libksud.so
           cp ../artifacts/ksud-x86_64-linux-android/ksud app/src/main/jniLibs/x86_64/libksud.so
           ls -lh app/src/main/jniLibs/*/libksud.so
-      - name: Download build keystore
+      - name: Download temporary build keystore
+        if: needs.prepare.outputs.using_key != 'true'
         uses: actions/download-artifact@v4
         with:
           name: build-keystore
           path: ../keystore
       - name: Write signing key
+        env:
+          USING_KEY: ${{ needs.prepare.outputs.using_key }}
+          KEYSTORE_B64: ${{ secrets.KEYSTORE }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          cp ../keystore/ks.jks key.jks
-          # shellcheck disable=SC1091
-          source ../keystore/ks.meta
+          if [ "$USING_KEY" = "true" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > key.jks
+            STOREPASS="${KEYSTORE_PASSWORD}"
+            ALIAS="${KEY_ALIAS}"
+            KEYPASS="${KEY_PASSWORD}"
+          else
+            cp ../keystore/ks.jks key.jks
+            # shellcheck disable=SC1091
+            source ../keystore/ks.meta
+          fi
           {
             echo "KEYSTORE_FILE=$(pwd)/key.jks"
             echo "KEYSTORE_PASSWORD=${STOREPASS}"
