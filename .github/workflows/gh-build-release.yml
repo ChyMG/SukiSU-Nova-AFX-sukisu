@@ -1,0 +1,433 @@
+name: Build & Release (GitHub)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v4.1.3-afx-sukisu). Leave empty to auto-generate.'
+        required: false
+        default: ''
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  PACKAGE_NAME: org.afx.sukisu
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      version_code: ${{ steps.ver.outputs.version_code }}
+      version_name: ${{ steps.ver.outputs.version_name }}
+      expected_size: ${{ steps.sig.outputs.expected_size }}
+      expected_hash: ${{ steps.sig.outputs.expected_hash }}
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Compute version
+        id: ver
+        run: |
+          set -eux
+          COUNT=$(git rev-list --count HEAD)
+          VERSION_CODE=$((30000 + COUNT + 996))
+          TAG_NAME=$(git describe --tags --always --abbrev=0 --match 'v[0-9]*' 2>/dev/null || true)
+          if [ -z "$TAG_NAME" ] || echo "$TAG_NAME" | grep -Eq '^[0-9a-f]{7,40}$'; then
+            TAG_NAME=$(git tag --list 'v*' --sort=-v:refname | head -n1)
+          fi
+          [ -n "$TAG_NAME" ] || TAG_NAME="v0.0.0"
+          echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
+          echo "version_name=${TAG_NAME}-${COUNT}" >> "$GITHUB_OUTPUT"
+          echo "Version: code=$VERSION_CODE name=${TAG_NAME}-${COUNT}"
+      - name: Resolve tag
+        id: tag
+        run: |
+          set -eux
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          elif [ "${{ github.ref_type }}" = "tag" ]; then
+            TAG="${{ github.ref_name }}"
+          else
+            TAG="build-$(date -u +%Y%m%d-%H%M%S)-g$(git rev-parse --short HEAD)"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG"
+      - name: Prepare signing key and compute manager signature
+        id: sig
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          if [ -n "${KEYSTORE_B64:-}" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > out/ks.jks
+            STOREPASS="${KEYSTORE_PASSWORD:-android}"
+            ALIAS="${KEY_ALIAS:-key0}"
+            KEYPASS="${KEY_PASSWORD:-$STOREPASS}"
+            echo "using_provided_key=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No KEYSTORE secret found; generating a temporary build key (signature will be unique to this key)."
+            STOREPASS=android
+            ALIAS=afxkey
+            KEYPASS=android
+            keytool -genkeypair -v -storetype JKS -keystore out/ks.jks \
+              -alias "$ALIAS" -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "$STOREPASS" -keypass "$KEYPASS" \
+              -dname "CN=SukiSU-AFX, OU=Build, O=AFX, L=NA, S=NA, C=US"
+            echo "using_provided_key=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          CERT_HEX=$(keytool -exportcert -keystore out/ks.jks -alias "$ALIAS" -storepass "$STOREPASS" -rfc 2>/dev/null \
+            | openssl x509 -outform der 2>/dev/null | xxd -p | tr -d '\n')
+          CERT_LEN=$(printf '%s' "$CERT_HEX" | wc -c)
+          CERT_LEN=$((CERT_LEN / 2))
+          EXPECTED_HASH=$(printf '%s' "$CERT_HEX" | xxd -r -p | sha256sum | awk '{print $1}')
+          EXPECTED_SIZE=$(printf '0x%x' "$CERT_LEN")
+          echo "expected_size=$EXPECTED_SIZE" >> "$GITHUB_OUTPUT"
+          echo "expected_hash=$EXPECTED_HASH" >> "$GITHUB_OUTPUT"
+          echo "Manager signature: size=$EXPECTED_SIZE hash=$EXPECTED_HASH"
+          cat > out/ks.meta <<META
+STOREPASS=$STOREPASS
+ALIAS=$ALIAS
+KEYPASS=$KEYPASS
+META
+
+      - name: Upload build keystore (for manager signing)
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-keystore
+          path: |
+            out/ks.jks
+            out/ks.meta
+          retention-days: 1
+
+  build-lkm:
+    runs-on: ubuntu-latest
+    needs: [prepare]
+    strategy:
+      fail-fast: false
+      matrix:
+        kmi:
+          - android12-5.10
+          - android13-5.10
+          - android13-5.15
+          - android14-5.15
+          - android14-6.1
+          - android15-6.6
+          - android16-6.12
+          - android17-6.18
+    container:
+      image: ghcr.io/ylarod/ddk-min:${{ matrix.kmi }}-20260828
+      options: --privileged
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Build kernelsu.ko
+        working-directory: kernel
+        env:
+          KMI: ${{ matrix.kmi }}
+          KSU_PACKAGE_NAME: ${{ env.PACKAGE_NAME }}
+          KSU_EXPECTED_SIZE: ${{ needs.prepare.outputs.expected_size }}
+          KSU_EXPECTED_HASH: ${{ needs.prepare.outputs.expected_hash }}
+          KSU_VERSION: ${{ needs.prepare.outputs.version_code }}
+        run: |
+          set -eux
+          make CONFIG_KSU=m CONFIG_KPM=y CC=clang \
+            KSU_PACKAGE_NAME="$KSU_PACKAGE_NAME" \
+            KSU_EXPECTED_SIZE="$KSU_EXPECTED_SIZE" \
+            KSU_EXPECTED_HASH="$KSU_EXPECTED_HASH" \
+            KSU_VERSION="$KSU_VERSION" \
+            KSU_BUILD_REF=release
+          mkdir -p ../out
+          cp kernelsu.ko "../out/${KMI}_kernelsu.ko"
+          llvm-strip -d "../out/${KMI}_kernelsu.ko" || true
+          ls -lh "../out/${KMI}_kernelsu.ko"
+          echo "---"
+          strings kernelsu.ko | grep -F "$KSU_PACKAGE_NAME" | head -n 5 || true
+      - name: Upload LKM
+        uses: actions/upload-artifact@v4
+        with:
+          name: lkm-${{ matrix.kmi }}
+          path: out/${{ matrix.kmi }}_kernelsu.ko
+
+  build-ksuinit:
+    runs-on: ubuntu-latest
+    needs: [prepare]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Install targets
+        run: rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android riscv64-linux-android
+      - name: Setup Android NDK
+        uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: r26d
+          add-to-path: false
+      - name: Build ksuinit (all archs)
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          set -eux
+          NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_aarch64_linux_android="$NDK_BIN/aarch64-linux-android26-clang"
+          export CC_armv7_linux_androideabi="$NDK_BIN/armv7a-linux-androideabi26-clang"
+          export CC_x86_64_linux_android="$NDK_BIN/x86_64-linux-android26-clang"
+          export CC_riscv64_linux_android="$NDK_BIN/riscv64-linux-android35-clang"
+          export AR_aarch64_linux_android="$NDK_BIN/llvm-ar"
+          export AR_armv7_linux_androideabi="$NDK_BIN/llvm-ar"
+          export AR_x86_64_linux_android="$NDK_BIN/llvm-ar"
+          export AR_riscv64_linux_android="$NDK_BIN/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
+          export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$CC_armv7_linux_androideabi"
+          export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$CC_x86_64_linux_android"
+          export CARGO_TARGET_RISCV64_LINUX_ANDROID_LINKER="$CC_riscv64_linux_android"
+
+          cargo build -p ksuinit --target aarch64-linux-android --release
+          cargo build -p ksuinit --target armv7-linux-androideabi --release
+          cargo build -p ksuinit --target x86_64-linux-android --release
+          # riscv64 needs nightly -Zbuild-std for Android target
+          cargo +nightly build -Z build-std=std,panic_abort -p ksuinit --target riscv64-linux-android --release || \
+            echo "riscv64 ksuinit build failed (non-fatal)"
+
+          mkdir -p out
+          cp target/aarch64-linux-android/release/ksuinit out/ksuinit-aarch64
+          cp target/armv7-linux-androideabi/release/ksuinit out/ksuinit-arm
+          cp target/x86_64-linux-android/release/ksuinit out/ksuinit-x86_64
+          if [ -f target/riscv64-linux-android/release/ksuinit ]; then
+            cp target/riscv64-linux-android/release/ksuinit out/ksuinit-riscv64
+          fi
+          ls -lh out/
+      - name: Upload ksuinit
+        uses: actions/upload-artifact@v4
+        with:
+          name: ksuinit
+          path: out/*
+
+  build-ksud:
+    runs-on: ubuntu-latest
+    needs: [prepare, build-lkm, build-ksuinit]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-linux-android
+            android_abi: aarch64
+          - target: armv7-linux-androideabi
+            android_abi: arm
+          - target: x86_64-linux-android
+            android_abi: x86_64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install target
+        run: rustup target add ${{ matrix.target }}
+      - name: Setup Android NDK
+        uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: r26d
+          add-to-path: false
+      - name: Download LKM artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: lkm-*
+          path: artifacts/lkm
+          merge-multiple: false
+      - name: Download ksuinit
+        uses: actions/download-artifact@v4
+        with:
+          name: ksuinit
+          path: artifacts/ksuinit
+      - name: Pack LKM and ksuinit into ksud
+        run: |
+          set -eux
+          mkdir -p userspace/ksud/bin/aarch64 userspace/ksud/bin/arm userspace/ksud/bin/x86_64 userspace/ksud/bin/riscv64
+          # embed LKMs for all KMIs (ksud carries them for install)
+          find artifacts/lkm -type f -name '*_kernelsu.ko' -exec cp -fv {} userspace/ksud/bin/aarch64/ \;
+          # ksuinit per arch
+          cp -fv artifacts/ksuinit/ksuinit-aarch64 userspace/ksud/bin/aarch64/ksuinit
+          cp -fv artifacts/ksuinit/ksuinit-arm userspace/ksud/bin/arm/ksuinit
+          cp -fv artifacts/ksuinit/ksuinit-x86_64 userspace/ksud/bin/x86_64/ksuinit
+          if [ -f artifacts/ksuinit/ksuinit-riscv64 ]; then
+            cp -fv artifacts/ksuinit/ksuinit-riscv64 userspace/ksud/bin/riscv64/ksuinit
+          fi
+          echo "== packed =="
+          ls -la userspace/ksud/bin/aarch64/
+      - name: Build ksud
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          KSU_PACKAGE_NAME: ${{ env.PACKAGE_NAME }}
+        run: |
+          set -eux
+          NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          SYSROOT="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
+          case "${{ matrix.target }}" in
+            aarch64-linux-android)
+              export CC_aarch64_linux_android="$NDK_BIN/aarch64-linux-android26-clang"
+              export AR_aarch64_linux_android="$NDK_BIN/llvm-ar"
+              export RANLIB_aarch64_linux_android="$NDK_BIN/llvm-ranlib"
+              export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
+              export CARGO_TARGET_AARCH64_LINUX_ANDROID_AR="$AR_aarch64_linux_android"
+              export BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android="--sysroot=$SYSROOT -I$SYSROOT/usr/include -I$SYSROOT/usr/include/aarch64-linux-android"
+              ;;
+            armv7-linux-androideabi)
+              export CC_armv7_linux_androideabi="$NDK_BIN/armv7a-linux-androideabi26-clang"
+              export AR_armv7_linux_androideabi="$NDK_BIN/llvm-ar"
+              export RANLIB_armv7_linux_androideabi="$NDK_BIN/llvm-ranlib"
+              export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$CC_armv7_linux_androideabi"
+              export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_AR="$AR_armv7_linux_androideabi"
+              export BINDGEN_EXTRA_CLANG_ARGS_armv7_linux_androideabi="--sysroot=$SYSROOT -I$SYSROOT/usr/include -I$SYSROOT/usr/include/arm-linux-androideabi"
+              ;;
+            x86_64-linux-android)
+              export CC_x86_64_linux_android="$NDK_BIN/x86_64-linux-android26-clang"
+              export AR_x86_64_linux_android="$NDK_BIN/llvm-ar"
+              export RANLIB_x86_64_linux_android="$NDK_BIN/llvm-ranlib"
+              export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$CC_x86_64_linux_android"
+              export CARGO_TARGET_X86_64_LINUX_ANDROID_AR="$AR_x86_64_linux_android"
+              export BINDGEN_EXTRA_CLANG_ARGS_x86_64_linux_android="--sysroot=$SYSROOT -I$SYSROOT/usr/include -I$SYSROOT/usr/include/x86_64-linux-android"
+              ;;
+          esac
+          cargo build --target ${{ matrix.target }} --release -p ksud
+      - name: Upload ksud
+        uses: actions/upload-artifact@v4
+        with:
+          name: ksud-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/ksud
+
+  build-manager:
+    runs-on: ubuntu-latest
+    needs: [prepare, build-ksud]
+    defaults:
+      run:
+        working-directory: manager
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+      - uses: android-actions/setup-android@v3
+      - name: Download ksud (aarch64)
+        uses: actions/download-artifact@v4
+        with:
+          name: ksud-aarch64-linux-android
+          path: artifacts/ksud-aarch64-linux-android
+      - name: Download ksud (armv7)
+        uses: actions/download-artifact@v4
+        with:
+          name: ksud-armv7-linux-androideabi
+          path: artifacts/ksud-armv7-linux-androideabi
+      - name: Download ksud (x86_64)
+        uses: actions/download-artifact@v4
+        with:
+          name: ksud-x86_64-linux-android
+          path: artifacts/ksud-x86_64-linux-android
+      - name: Copy ksud to jniLibs
+        run: |
+          set -eux
+          mkdir -p app/src/main/jniLibs/arm64-v8a app/src/main/jniLibs/armeabi-v7a app/src/main/jniLibs/x86_64
+          cp ../artifacts/ksud-aarch64-linux-android/ksud app/src/main/jniLibs/arm64-v8a/libksud.so
+          cp ../artifacts/ksud-armv7-linux-androideabi/ksud app/src/main/jniLibs/armeabi-v7a/libksud.so
+          cp ../artifacts/ksud-x86_64-linux-android/ksud app/src/main/jniLibs/x86_64/libksud.so
+          ls -lh app/src/main/jniLibs/*/libksud.so
+      - name: Download build keystore
+        uses: actions/download-artifact@v4
+        with:
+          name: build-keystore
+          path: ../keystore
+      - name: Write signing key
+        run: |
+          set -euo pipefail
+          cp ../keystore/ks.jks key.jks
+          # shellcheck disable=SC1091
+          source ../keystore/ks.meta
+          {
+            echo "KEYSTORE_FILE=$(pwd)/key.jks"
+            echo "KEYSTORE_PASSWORD=${STOREPASS}"
+            echo "KEY_ALIAS=${ALIAS}"
+            echo "KEY_PASSWORD=${KEYPASS}"
+          } >> gradle.properties
+      - name: Build manager APK
+        env:
+          KSU_PACKAGE_NAME: ${{ env.PACKAGE_NAME }}
+        run: |
+          set -eux
+          chmod +x ./gradlew
+          ./gradlew :app:assembleRelease -PKSU_PACKAGE_NAME="$KSU_PACKAGE_NAME"
+          ls -lh app/build/outputs/apk/release/*.apk
+      - name: Upload manager APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: manager-apk
+          path: manager/app/build/outputs/apk/release/*.apk
+
+  release:
+    runs-on: ubuntu-latest
+    needs: [prepare, build-manager, build-lkm, build-ksud, build-ksuinit]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+      - name: Prepare release assets
+        run: |
+          set -eux
+          mkdir -p release/lkm release/ksud release/ksuinit
+          find dist/manager-apk -name '*.apk' -exec cp -fv {} release/ \;
+          find dist -path '*/lkm-*/*_kernelsu.ko' -exec cp -fv {} release/lkm/ \;
+          find dist -type f -path '*/ksud-*/ksud' | while read -r f; do
+            name=$(basename "$(dirname "$f")")
+            cp -fv "$f" "release/ksud/${name}"
+          done
+          if [ -d dist/ksuinit ]; then
+            find dist/ksuinit -type f -maxdepth 2 -exec cp -fv {} release/ksuinit/ \;
+          fi
+          echo "=== release tree ==="
+          ls -lR release
+          echo "=== package/signature ==="
+          echo "PACKAGE_NAME=${{ env.PACKAGE_NAME }}"
+          echo "EXPECTED_SIZE=${{ needs.prepare.outputs.expected_size }}"
+          echo "EXPECTED_HASH=${{ needs.prepare.outputs.expected_hash }}"
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: SukiSU Nova AFX ${{ needs.prepare.outputs.tag }}
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          make_latest: true
+          body: |
+            Automated build (LKM -> ksud+ksuinit -> manager).
+
+            - Package: `${{ env.PACKAGE_NAME }}`
+            - Manager signature size: `${{ needs.prepare.outputs.expected_size }}`
+            - Manager signature sha256: `${{ needs.prepare.outputs.expected_hash }}`
+            - Kernel accepts only this manager signature (baked into LKM/ksud build).
+
+            > Note: if no KEYSTORE secrets are configured, a temporary key is generated per run and the kernel will only accept that run's manager APK.
+          files: |
+            release/*.apk
+            release/lkm/*_kernelsu.ko
+            release/ksud/ksud-*
+            release/ksuinit/ksuinit-*
